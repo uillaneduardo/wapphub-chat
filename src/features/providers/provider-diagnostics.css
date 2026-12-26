@@ -23,3 +23,16 @@
 
 .diagnostic-search, .diagnostic-advanced { grid-column: 1 / -1; }
 .diagnostic-advanced summary { cursor: pointer; padding-block: 8px; }
+.diagnostic-intro, .diagnostic-meta { color: var(--text-muted); font-size: 13px; }
+.diagnostic-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block: 8px; }
+.diagnostic-row-heading { align-items: flex-start; flex-wrap: wrap; }
+.diagnostic-row-heading strong { flex: 1 1 180px; }
+.diagnostic-status { border: 1px solid var(--border); border-radius: 16px; padding: 3px 8px; }
+.diagnostic-health-groups { display: grid; gap: 16px; }
+.diagnostic-health-groups section { border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.diagnostic-health-groups h3 { font-size: 15px; margin: 0 0 12px; }
+.diagnostic-health { margin: 0; gap: 8px; }
+.diagnostic-health > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.diagnostic-health dd { margin: 0; }
+.diagnostic-loading { color: var(--text-muted); font-size: 13px; }
+@media (max-width: 360px) { .diagnostic-health > div { grid-template-columns: 1fr; gap: 3px; } }
