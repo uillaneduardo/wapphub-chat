@@ -439,3 +439,28 @@ it('P1.1 explicit discard removes the failed local intent and allows a fresh att
  fireEvent.change(input, { target: { files: [new File(['new'], 'new.webm', { type: 'audio/webm' })] } }); fireEvent.click(screen.getByRole('button', { name: 'Enviar mensagem' })); await screen.findByText('Erro');
  expect(upload).toHaveBeenCalledTimes(2); expect(upload.mock.calls[1]![1].name).toBe('new.webm'); expect(send).not.toHaveBeenCalled(); localStorage.clear(); vi.restoreAllMocks();
 });
+
+it('renders the first message page while optional sidebar requests are still pending', async () => {
+  mockBase();
+  vi.mocked(chatApi.getContact).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(chatApi.listNotes).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(chatApi.listTags).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(chatApi.listMessages).mockResolvedValue({ items: [message('fast', 'fast-client', 'Mensagem disponível')], nextCursor: null });
+  renderDetail();
+  expect(await screen.findByText('Mensagem disponível')).toBeInTheDocument();
+  expect(chatApi.listMessages).toHaveBeenCalledTimes(1);
+});
+
+it('coalesces history notifications without blocking live message updates', async () => {
+  mockBase();
+  vi.mocked(chatApi.listMessages).mockResolvedValue({ items: [message('initial', 'initial-client', 'Inicial')], nextCursor: null });
+  vi.mocked(chatApi.getMessage).mockResolvedValue(message('live', 'live-client', 'Ao vivo'));
+  renderDetail(); await screen.findByText('Inicial');
+  const event = { version: 1 as const, eventId: '42', organizationId: 'org-1', type: 'conversation.history.updated' as const, entityId: 'conv-1', occurredAt: '2026-10-08T00:00:02Z', payload: { resourceId: 'conv-1', conversationId: 'conv-1' } };
+  await act(async () => {
+    await Promise.all(Array.from({ length: 8 }, () => realtimeBus.emit(event)));
+    await realtimeBus.emit({ ...event, type: 'message.created', entityId: 'live', payload: { resourceId: 'live', conversationId: 'conv-1' } });
+  });
+  expect(await screen.findByText('Ao vivo')).toBeInTheDocument();
+  await waitFor(() => expect(chatApi.listMessages).toHaveBeenCalledTimes(2), { timeout: 2500 });
+});

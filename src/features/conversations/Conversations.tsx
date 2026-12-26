@@ -120,22 +120,39 @@ function ConversationViewContent() {
 
   useEffect(() => {
     let active = true; const controller = new AbortController(); setLoading(true); setError(''); setDetailError(''); setConversation(null); setContact(null); setMessages([]); setMessageCursor(null); messageCursors.current = [undefined]; setNotes([]); noteCursors.current = [undefined]; setNotesCursor(null); setTags([]);
+    // Both endpoints enforce authorization. Start the first page in parallel
+    // and apply it only after the conversation itself has been authorized.
+    const firstPage = can('messages.read')
+      ? chatApi.listMessages(conversationId, undefined, controller.signal).then(
+          page => ({ ok: true as const, page }),
+          reason => ({ ok: false as const, reason }))
+      : Promise.resolve(null);
     bootstrap.current = chatApi.getConversation(conversationId, controller.signal).then(async (current) => {
       if (!active) return; readScope.current = current.readScope; setConversation(current);
-      const tasks = await Promise.allSettled([
-        can('contacts.read') ? chatApi.getContact(current.contactId, controller.signal) : Promise.resolve(null),
-        can('messages.read') ? chatApi.listMessages(conversationId, undefined, controller.signal) : Promise.resolve(null),
-        can('tags.read') ? chatApi.listTags(undefined, controller.signal) : Promise.resolve(null),
-        can('notes.read') ? chatApi.listNotes(conversationId, undefined, controller.signal) : Promise.resolve(null),
-      ]);
-      if (!active) return;
-      const [contactResult, messagesResult, tagsResult, notesResult] = tasks;
-      if (contactResult.status === 'fulfilled' && contactResult.value) setContact(contactResult.value);
-      if (messagesResult.status === 'fulfilled' && messagesResult.value) { setMessages(mergeMessages([], messagesResult.value.items)); setMessageCursor(messagesResult.value.nextCursor); }
-      if (tagsResult.status === 'fulfilled' && tagsResult.value) setTags(tagsResult.value.items);
-      if (notesResult.status === 'fulfilled' && notesResult.value) { setNotes(notesResult.value.items); setNotesCursor(notesResult.value.nextCursor); }
-      setLoading(false);
-    }).catch((reason: unknown) => { if (active) { setError(reason instanceof Error ? reason.message : 'Não foi possível abrir esta conversa.'); setLoading(false); } });
+      // Render the message page as soon as it arrives. Optional sidebar
+      // requests must not hold the conversation's loading state open.
+      const optional = <T,>(request: Promise<T>, apply: (value: T) => void) => {
+        void request.then(value => { if (active) apply(value); }).catch(() => undefined);
+      };
+      if (can('contacts.read')) optional(chatApi.getContact(current.contactId, controller.signal), setContact);
+      if (can('tags.read')) optional(chatApi.listTags(undefined, controller.signal), page => setTags(page.items));
+      if (can('notes.read')) optional(chatApi.listNotes(conversationId, undefined, controller.signal), page => {
+        setNotes(current => [...new Map([...page.items, ...current].map(note => [note.id, note])).values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt)));
+        if (noteCursors.current.length === 1) setNotesCursor(page.nextCursor);
+      });
+      try {
+        if (can('messages.read')) {
+          const result = await firstPage;
+          if (!active) return;
+          if (!result) return;
+          if (!result.ok) throw result.reason;
+          const page = result.page;
+          setMessages(previous => mergeMessages(previous, page.items)); setMessageCursor(page.nextCursor);
+        }
+      } catch (reason) {
+        if (active) setDetailError(reason instanceof Error ? reason.message : 'Não foi possível carregar as mensagens.');
+      } finally { if (active) setLoading(false); }
+    }).catch((reason: unknown) => { controller.abort(); if (active) { setError(reason instanceof Error ? reason.message : 'Não foi possível abrir esta conversa.'); setLoading(false); } });
     return () => { active = false; controller.abort(); contentEpoch.current += 1; };
   }, [conversationId, sessionUserId, can]);
 
@@ -185,6 +202,30 @@ function ConversationViewContent() {
 
   const prepareHistoryUpdate = scroll.preparePrepend;
   useEffect(() => {
+    // History imports emit many updates for the same thread. Reconcile them
+    // together without blocking the shared realtime event queue.
+    const historyRequest = new AbortController();
+    let historyTimer: ReturnType<typeof setTimeout> | undefined;
+    let historyRunning = false, historyPending = false;
+    const scheduleHistory = () => {
+      historyPending = true;
+      if (historyTimer || historyRunning || historyRequest.signal.aborted) return;
+      historyTimer = setTimeout(() => {
+        historyTimer = undefined;
+        if (historyRequest.signal.aborted) return;
+        historyPending = false; historyRunning = true;
+        prepareHistoryUpdate();
+        void (async () => {
+          await refreshConversation(historyRequest.signal, false);
+          await refreshVisibleMessages(historyRequest.signal);
+        })().catch(() => {
+          if (!historyRequest.signal.aborted) setDetailError('Não foi possível atualizar o histórico. Reabra a conversa para tentar novamente.');
+        }).finally(() => {
+          historyRunning = false;
+          if (historyPending && !historyRequest.signal.aborted) scheduleHistory();
+        });
+      }, 500);
+    };
     const refreshConversation = async (signal: AbortSignal, reset: boolean) => {
       if (reset && !signal.aborted) { contentEpoch.current += 1; reads.current.forEach((read) => read.abort()); setMessages([]); setNotes([]); noteCursors.current = [undefined]; messageCursors.current = [undefined]; setMessageCursor(null); setNotesCursor(null); }
       try {
@@ -224,7 +265,7 @@ function ConversationViewContent() {
         throw reason;
       }
     };
-    return realtimeBus.subscribe(async (event, signal) => {
+    const unsubscribe = realtimeBus.subscribe(async (event, signal) => {
       if (!chatEventTypes.has(event.type) || event.organizationId !== session?.currentOrganizationId) return;
       await bootstrap.current;
       if (signal.aborted) return;
@@ -232,7 +273,7 @@ function ConversationViewContent() {
       if (event.type === 'contacts.updated') { await refreshConversation(signal, false); return; }
       const related = event.type.startsWith('conversation.') && !event.type.startsWith('conversation.tag.') ? event.entityId : event.payload.conversationId;
       if (related !== conversationId) return;
-      if (event.type === 'conversation.history.updated') { prepareHistoryUpdate(); await refreshConversation(signal, false); await refreshVisibleMessages(signal); return; }
+      if (event.type === 'conversation.history.updated') { scheduleHistory(); return; }
       if (event.type.startsWith('message.')) { await refreshMessage(event.entityId, signal); return; }
       if (event.type === 'note.created') { await refreshNotes(signal); return; }
       await refreshConversation(signal, event.type === 'conversation.transferred' || event.type === 'conversation.assigned');
@@ -247,6 +288,7 @@ function ConversationViewContent() {
         }
       }
     } });
+    return () => { unsubscribe(); historyRequest.abort(); clearTimeout(historyTimer); };
   }, [conversationId, session?.currentOrganizationId, navigate, refreshVisibleMessages, refreshNotes, refreshTags, can, prepareHistoryUpdate, scroll.historyRef]);
 
   async function loadOlderMessages() {
